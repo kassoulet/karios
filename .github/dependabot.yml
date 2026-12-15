@@ -1,0 +1,37 @@
+version: 2
+updates:
+  # Keeps the commit-SHA pins in .github/workflows up to date
+  # (the "# vX.Y.Z" comments are updated along with them).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # One weekly PR for all pip updates. The root entry also covers site/. The lock files
+  # (ci/*.txt, site/requirements-lock.txt) are hashed and must stay consistent: if the PR's
+  # install fails with ResolutionImpossible, regenerate the lock with the command at its top
+  # (add --upgrade) instead of merging package bumps one by one.
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /ci
+    schedule:
+      interval: weekly
+    versioning-strategy: increase-if-necessary
+    groups:
+      pip:
+        patterns: ["*"]
+    ignore:
+      # Sphinx 9.1 (the site lock's version for Python < 3.13) requires docutils < 0.23:
+      # remove once the site moves to a Sphinx that accepts it.
+      - dependency-name: docutils
+        versions: [">=0.23"]
+
+  # Keeps the digest pinned in ci/Dockerfile-test up to date.
+  - package-ecosystem: docker
+    directory: /ci
+    schedule:
+      interval: weekly

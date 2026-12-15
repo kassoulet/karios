@@ -26,10 +26,15 @@ extensions = [
 ]
 
 templates_path = ["_templates"]
-exclude_patterns = []
+# welcome.md is only pulled into index.rst by `.. include::`; building it as a page too
+# would define its labels twice.
+exclude_patterns = ["welcome.md"]
 todo_include_todos = True
 
 myst_enable_extensions = ["fieldlist", "colon_fence"]
+# Anchors for headings down to level 4, so `[text](#heading-slug)` links work in the site as
+# they do on GitHub.
+myst_heading_anchors = 4
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output

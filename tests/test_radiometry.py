@@ -3,8 +3,9 @@
 """Unit tests for the shared radiometric stretch."""
 
 import numpy as np
+import pytest
 
-from karios.core.radiometry import laplacian_to_uint8, to_uint8
+from karios.core.radiometry import fast_percentile, laplacian_to_uint8, to_uint8
 
 
 def _texture(size=64, seed=0):
@@ -225,3 +226,66 @@ def test_laplacian_uniform_nonzero_response_does_not_divide_by_zero():
     value = int(out[0, 0])
     assert np.array_equal(out, np.full((8, 8), value, np.uint8))
     assert value > 128
+
+
+def test_laplacian_binary_fast_path_matches_the_general_formula():
+    """power >= 1 skips the percentile and float64 work: its output must still be
+    exactly what the signed power law gives at exponent 0, sign(y) * 127 + 128."""
+    rng = np.random.default_rng(0)
+    response = rng.normal(size=(64, 64)).astype(np.float32)
+    response[rng.random((64, 64)) < 0.2] = 0.0
+    expected = (np.sign(response) * 127.0 + 128.0).astype(np.uint8)
+
+    for power in (1.0, 1.5):
+        out = laplacian_to_uint8(response, power=power)
+        assert out.dtype == np.uint8
+        assert np.array_equal(out, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "single row"])
+def test_laplacian_binary_fast_path_on_every_layout_and_special_value(dtype, layout):
+    """The OpenCV path (contiguous 2-D float32) and the numpy one give the same bytes,
+    NaN and signed zero included: 128 for both, as sign() would give."""
+    rng = np.random.default_rng(1)
+    response = rng.normal(size=(301, 257)).astype(dtype)
+    response[rng.random(response.shape) < 0.2] = 0.0
+    response.flat[:7] = [np.nan, np.inf, -np.inf, 0.0, -0.0, 1e-45, -1e-45]
+    if layout == "strided":
+        response = response[:, ::2]
+    elif layout == "single row":
+        response = response[:1]
+    expected = np.full(response.shape, 128, dtype=np.uint8)
+    expected[response > 0] = 255
+    expected[response < 0] = 1
+
+    out = laplacian_to_uint8(response, power=1.0)
+
+    assert out.dtype == np.uint8 and out.shape == response.shape
+    assert np.array_equal(out, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("size", [1, 2, 7, 1001])
+@pytest.mark.parametrize("q", [0, 0.5, 2, 50, 98, 99.5, 100, [2, 98], [0.5, 99.5]])
+def test_fast_percentile_is_np_percentile_bit_for_bit(dtype, size, q):
+    """The histogram percentile gives np.percentile's value, type and dtype."""
+    rng = np.random.default_rng(size)
+    for high in (1, 5, 256, np.iinfo(dtype).max):
+        array = rng.integers(0, high, size, endpoint=True).astype(dtype)
+        exclude = rng.random(size) < 0.3
+        exclude[0] = False
+        for excluded in (None, exclude):
+            kept = array if excluded is None else array[~excluded]
+            expected = np.percentile(kept, q)
+            got = fast_percentile(array, q, excluded)
+            assert type(got) is type(expected)
+            assert np.asarray(got).dtype == np.asarray(expected).dtype
+            assert np.array_equal(got, expected)
+
+
+def test_fast_percentile_falls_back_to_np_percentile_for_other_dtypes():
+    array = np.array([[1.5, -2.0], [7.25, 3.0]])
+    exclude = np.array([[False, True], [False, False]])
+
+    assert fast_percentile(array, 50, exclude) == np.percentile([1.5, 7.25, 3.0], 50)

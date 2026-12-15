@@ -98,6 +98,42 @@ def test_ce_plot_configuration():
 
     assert config.fig_size == 15
     assert config.ce_scatter_colormap == "hot"
+    assert config.ce_scatter_limit is None
+
+
+def test_plot_configuration_value_ranges_default():
+    """vmin / vmax keys are optional: older configuration files keep working."""
+    config = OverviewPlotConfiguration(
+        fig_size=10,
+        shift_colormap="viridis",
+        shift_auto_axes_limit=True,
+        shift_axes_limit=5.0,
+        theta_colormap="plasma",
+    )
+
+    assert config.shift_vmin is None
+    assert config.shift_vmax is None
+    assert config.theta_vmin == -180.0
+    assert config.theta_vmax == 180.0
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: OverviewPlotConfiguration(
+            10, "viridis", True, 5.0, "plasma", shift_vmin=3, shift_vmax=3
+        ),
+        lambda: OverviewPlotConfiguration(
+            10, "viridis", True, 5.0, "plasma", theta_vmin=90, theta_vmax=-90
+        ),
+        lambda: CEPlotConfiguration(9, "jet", ce_scatter_limit=0.0),
+        lambda: CEPlotConfiguration(9, "jet", ce_scatter_limit=-5.0),
+    ],
+)
+def test_plot_configuration_rejects_empty_value_range(factory):
+    """A minimum not strictly below its maximum is a configuration error."""
+    with pytest.raises(ConfigurationError):
+        factory()
 
 
 def test_accuracy_analysis_configuration():
@@ -105,6 +141,54 @@ def test_accuracy_analysis_configuration():
     config = AccuracyAnalysisConfiguration(confidence_threshold=0.95)
 
     assert config.confidence_threshold == 0.95
+    assert config.zncc_threshold is None
+
+
+@pytest.mark.parametrize("zncc_threshold", [-1.5, 1.01])
+def test_accuracy_analysis_rejects_zncc_threshold_out_of_range(zncc_threshold):
+    """A ZNCC is between -1 and 1: a threshold out of it is a configuration error."""
+    with pytest.raises(ConfigurationError):
+        AccuracyAnalysisConfiguration(confidence_threshold=0.4, zncc_threshold=zncc_threshold)
+
+
+def test_accuracy_analysis_default_ce_levels_are_90_and_95():
+    """Without ce_levels, the circular error stays reported at 90 and 95 %."""
+    assert AccuracyAnalysisConfiguration(confidence_threshold=0.4).ce_levels == [90.0, 95.0]
+
+
+def test_accuracy_analysis_ce_levels_are_sorted_floats_without_duplicates():
+    config = AccuracyAnalysisConfiguration(confidence_threshold=0.4, ce_levels=[99.7, 90, 90, 50])
+    assert config.ce_levels == [50.0, 90.0, 99.7]
+    assert all(isinstance(level, float) for level in config.ce_levels)
+
+
+@pytest.mark.parametrize(
+    "ce_levels",
+    [[], [0], [100], [-5], [100.5], [float("nan")], ["a"], ["90"], [True], [None], "90", 90],
+)
+def test_accuracy_analysis_rejects_invalid_ce_levels(ce_levels):
+    """A level is a percentage strictly between 0 and 100: anything else is a configuration error."""
+    with pytest.raises(ConfigurationError, match="ce_levels"):
+        AccuracyAnalysisConfiguration(confidence_threshold=0.4, ce_levels=ce_levels)
+
+
+def test_processing_configuration_reads_ce_levels():
+    config_dict = _v3_config_dict()
+    config_dict["processing_configuration"]["accuracy_analysis"]["ce_levels"] = [90, 95, 99.7]
+    config = ProcessingConfiguration.from_dict(config_dict)
+    assert config.accuracy_analysis_configuration.ce_levels == [90.0, 95.0, 99.7]
+
+
+def test_processing_configuration_without_ce_levels_keeps_the_default():
+    """Configuration files written before ce_levels still load."""
+    config = ProcessingConfiguration.from_dict(_v3_config_dict())
+    assert config.accuracy_analysis_configuration.ce_levels == [90.0, 95.0]
+
+
+def test_default_configuration_file_reports_ce90_and_ce95():
+    default = Path(__file__).parent.parent / "karios/configuration/processing_configuration.json"
+    config = ProcessingConfiguration.from_file(default)
+    assert config.accuracy_analysis_configuration.ce_levels == [90.0, 95.0]
 
 
 def test_shift_configuration():
@@ -490,3 +574,93 @@ if __name__ == "__main__":
     test_processing_configuration_from_dict_missing_keys()
     test_configuration_dataclass_immutability()
     print("All configuration tests passed!")
+
+
+def _v3_config_dict(overview_extra=None, ce_extra=None):
+    """Minimal configuration with KARIOS 3.0.0 plot keys added."""
+    overview = {
+        "fig_size": 10,
+        "shift_colormap": "viridis",
+        "shift_auto_axes_limit": False,
+        "shift_axes_limit": 5.0,
+        "theta_colormap": "plasma",
+    }
+    overview.update(overview_extra or {})
+    ce = {"fig_size": 15, "ce_scatter_colormap": "hot"}
+    ce.update(ce_extra or {})
+    return {
+        "processing_configuration": {
+            "klt_matching": {
+                "minDistance": 10,
+                "blocksize": 15,
+                "maxCorners": 20000,
+                "matching_winsize": 25,
+                "qualityLevel": 0.01,
+                "xStart": 0,
+                "tile_size": 1000,
+                "laplacian_kernel_size": 3,
+                "outliers_filtering": True,
+            },
+            "shift_image_processing": {"bias_correction_min_threshold": 5},
+            "accuracy_analysis": {"confidence_threshold": 0.95},
+        },
+        "plot_configuration": {
+            "overview": overview,
+            "shift": {
+                "fig_size": 12,
+                "scatter_colormap": "jet",
+                "scatter_auto_limit": True,
+                "scatter_min_limit": -10.0,
+                "scatter_max_limit": 10.0,
+                "histo_mean_bin_size": 5,
+            },
+            "dem": {"fig_size": 8, "show_fliers": False, "histo_mean_bin_size": 10},
+            "ce": ce,
+        },
+    }
+
+
+def test_v3_plot_keys_are_mapped_to_new_keys(caplog):
+    """KARIOS 3.0.0 configuration files still load, with a deprecation warning."""
+    config = ProcessingConfiguration.from_dict(
+        _v3_config_dict(
+            {"shift_axes_min_limit": 0.5, "theta_min_limit": -90.0, "theta_max_limit": 90.0},
+            {"ce_auto_limit": False, "ce_axes_limit": 3.0},
+        )
+    )
+
+    overview = config.overview_plot_configuration
+    assert overview.shift_vmin == 0.5
+    assert overview.theta_vmin == -90.0
+    assert overview.theta_vmax == 90.0
+    assert config.ce_plot_configuration.ce_scatter_limit == 3.0
+    assert "deprecated" in caplog.text
+
+
+def test_v3_plot_keys_that_did_not_apply_are_dropped():
+    """shift_axes_min_limit with auto limits, and ce_axes_limit with ce_auto_limit, did nothing."""
+    config = ProcessingConfiguration.from_dict(
+        _v3_config_dict(
+            {"shift_auto_axes_limit": True, "shift_axes_min_limit": 0.5},
+            {"ce_auto_limit": True, "ce_axes_limit": 3.0},
+        )
+    )
+
+    assert config.overview_plot_configuration.shift_vmin is None
+    assert config.ce_plot_configuration.ce_scatter_limit is None
+
+
+def test_v3_ce_auto_limit_false_uses_the_v3_default_limit():
+    """ce_auto_limit false without ce_axes_limit used the 3.0.0 default of 5.0."""
+    config = ProcessingConfiguration.from_dict(_v3_config_dict(ce_extra={"ce_auto_limit": False}))
+
+    assert config.ce_plot_configuration.ce_scatter_limit == 5.0
+
+
+def test_new_plot_keys_win_over_v3_keys():
+    """A key set with its new name is not overwritten by its 3.0.0 name."""
+    config = ProcessingConfiguration.from_dict(
+        _v3_config_dict({"theta_min_limit": -90.0, "theta_vmin": -45.0})
+    )
+
+    assert config.overview_plot_configuration.theta_vmin == -45.0

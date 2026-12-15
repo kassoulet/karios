@@ -8,6 +8,8 @@
 
 KLT-based Algorithm for Registration of Images from Observing Systems (KARIOS)
 
+<https://github.com/user-attachments/assets/ae1c28ff-fe07-44b8-9548-ec22725a9573>
+
 ## Introduction
 
 In general, quality assessment processes are fundamental to appreciate how well data is fit for Earth Observation application purposes. Those assessments dedicated to geometric accuracy are rarely open to community. As a consequence, it is difficult to inter compare data based on the same processes and to compare results based on harmonized mapping accuracy metrics.
@@ -20,29 +22,30 @@ Image matching process does not follow traditional approach because it is based 
 
 As shown in the following picture, KARIOS makes KLT algorithm compatible with remote sensing images embedding suitable pre-processing (image filtering) and post-processing (outlier filtering).
 
-![functional representation](docs/images/algorithm.PNG)
+![functional representation](docs/images/algorithm.png)
 
 > As an optional and experimental feature, KARIOS has the capability to detect large shifts between images. If a large shift is detected, the monitored image is shifted according to the offsets found, and the KLT matching is applied
 >
 > To enable large shift detection, use `--enable-large-shift-detection` program argument.
 >
-> Please note that it could use lot of memory in case of large images such as Sentinel2 10 m bands, e.g. 11GB for band B04.
+> The detection itself needs about 2.7 GB on a pair of Sentinel-2 10 m bands (10980 x 10980 pixels), and grows with the number of pixels.
 
 Furthermore, KARIOS analyses displacements between the two input image grids in both line (along-track) and pixel (across-track) directions, providing user with the three following items:
 
 ### Geometric Error overview
 
-![Geometric Error overview](docs/images/error_overview.PNG)
+![Geometric Error overview](docs/images/error_overview.png)
 
 ### Geometric accuracy report
 
-![Geometric accuracy report](docs/images/statistical_report.PNG)
+![Geometric accuracy report](docs/images/statistical_report.png)
 
 ### Geometric distortion analysis report
 
-![Geometric distortion analysis report](docs/images/disparity_map.PNG)
+![Geometric distortion analysis report](docs/images/disparity_map.png)
 
 The geometric accuracy report includes the following accuracy metrics, in both directions when relevant:
+
 - Root Mean Square Error
 - Minimum / Maximum Error
 - Mean Error
@@ -88,7 +91,7 @@ cd karios
    ```
 
    If the following error message  `CondaValueError: prefix already exists: <PATH_TO_CONDA_DIR>/envs/karios` appears, that means you already have a `karios` conda environment.
-   
+
    **Update it** with following command:
 
    ```bash
@@ -142,6 +145,7 @@ conda activate karios
 ### Input Requirements and recommendations
 
 KARIOS takes as inputs:
+
 - **Monitored image** (mandatory): The image to analyze for shifts/changes
 - **Reference image** (mandatory): The stable reference image for comparison
 - **Mask file** (optional): Exclude pixels from matching (co-registered the monitored image, having byte values, 0 are excluded while 1 are considered has valid for process)
@@ -151,6 +155,8 @@ Requirements:
 
 - Input images grids should be comparable. **The user should take care of data preparation**.  
   That means geo coded images must have the same footprint, same geotransform information (same cartographic projection, i.e. EPSG code) and same resolution.
+  A reference finer by an integer factor on the same grid is block-reduced onto the monitored
+  grid, see [`image_downsampling.reduce_reference`](#processing_configurationimage_downsampling).
 - Image pixel resolution should also be square (same X, Y) and unit meter.
 
 > **This is also applicable** to DEM and mask files for compatibility requirements.
@@ -166,6 +172,14 @@ Recommendation:
   maximum, where a single outlier compresses everything else. Mark such pixels as
   no-data in the raster, or exclude them with `--no-value`.
 - Input files shall contain only one layer (band) of data, and the format shall be recognized by GDAL library.
+
+### Breaking changes in 3.0.0
+
+- **Refused inputs**: images and masks that read other data are refused. That covers network paths (`/vsicurl`, `/vsis3`, `http://`...), VRT and web-service rasters, and OGR VRT, WFS, database and GPSBabel vector masks. Convert them to a plain file (e.g. GeoTIFF) first.
+- **Exit status**: `karios process` and `karios align` exit with status 1 on error (they always exited with 0). Scripts can now rely on it.
+- **Output folder names**: names derived from the input files are sanitized. Path traversal sequences are removed, characters other than letters, digits, `_`, `.` and `-` become `_`, and Windows reserved names get a `safe_` prefix. Inputs with spaces or special characters get differently named output folders.
+- **Pixel units**: images in a geographic CRS or on a rotated grid are measured in pixels, unless `--input-pixel-size` is given.
+- **API**: `AccuracyAnalysis` has the new required fields `rmse`, `min_error`, `max_error`, `std_dev` and `num_points`. They are NaN (`num_points` is 0) when no key point is confident. Code that builds it by hand must pass them.
 
 ## CLI Usage
 
@@ -267,6 +281,8 @@ karios process monitored.tif reference.tif mask.tif \
 | `--generate-key-points-mask`, `-kpm` | FLAG | Generate a tiff mask based on KP from KTL |
 | `--generate-intermediate-product`, `-gip` | FLAG | Generate a two-bands tiff based on KP with band 1 dx and band 2 dy |
 | `--generate-kp-chips`, `-gkc` | FLAG | Generate chip images centered on key points of monitored and reference products |
+| `--mosaic-tile-size`, `-mts` | INTEGER | Generate a checkerboard mosaic of the monitored and reference images with tiles of this size in pixel (e.g. 128), shown in the HTML report. 0 disables it [default: 0] |
+| `--generate-overlay`, `-gov` | FLAG | Generate an overlay of the monitored image, in red, and the reference image, in green and blue, shown in the HTML report. Aligned features are gray, shifted ones fringed in red and cyan |
 | `--no-value` | INTEGER | Filter out key points where reference or monitored image has this DN value. Can be used multiple times (e.g., `--no-value 0 --no-value 255`) |
 | `--dem-description` | TEXT | DEM source name. Added in generated DEM plots (example: "COPERNICUS DEM resampled to 10m") |
 
@@ -276,6 +292,8 @@ karios process monitored.tif reference.tif mask.tif \
 |--------|------|------------|
 | `--enable-large-shift-detection` | FLAG | Enable detection and correction of large pixel shifts. Mutually exclusive with `--enable-coarse-to-fine` |
 | `--enable-coarse-to-fine` | FLAG | Match by descending the image pyramid explicitly, keeping key points near data edges. Mutually exclusive with `--enable-large-shift-detection`, and not compatible with `laplacian_kernel_size: "auto"`. See [KLT param leverage](#maxlevel--coarse-to-fine-matching) |
+| `--no-reference-reduction` | FLAG | Reject a reference finer than the monitored image by an integer factor on the same grid instead of block-reducing it onto the monitored grid. See [`image_downsampling.reduce_reference`](#processing_configurationimage_downsampling) |
+| `--ce-levels` | TEXT | Circular error levels to compute and report, in percent, comma separated (e.g. `90,95,99.7`). Overrides [`accuracy_analysis.ce_levels`](#processing_configurationaccuracy_analysis) of the configuration file |
 | `--laplacian-power` | FLOAT [0.0-1.0] | Shape of the Laplacian rescale feeding the KLT tracker. `0` keeps it as the plain percentile-normalized value; `1` (default) saturates it to a near-binary response, deliberately reproducing the historical behaviour's cross-sensor matching robustness; values in between interpolate via a signed power law. |
 
 #### Logging Options
@@ -343,6 +361,7 @@ match_result, accuracy, reports = api.process(
 print(f"CE90: {accuracy.ce90:.3f}")
 print(f"Mean shift X: {accuracy.mean_x:.3f} pixels")
 print(f"Generated reports: {reports.overview_plot}")
+print(f"Matching confidence: {accuracy.quality.verdict} ({accuracy.quality.confidence:.0%})")
 ```
 
 ### Batch Processing Example
@@ -383,7 +402,7 @@ for monitored, reference, mask, dem in image_pairs:
 - **RuntimeConfiguration**: Output settings, processing flags, optional descriptions
 - **KariosAPI**: Main processing interface
 - **MatchResult**: Key point matches and image metadata
-- **AccuracyAnalysis**: Statistical metrics (CE90, RMSE, etc.)
+- **AccuracyAnalysis**: Statistical metrics: `mean_x`, `mean_y`, `std_x`, `std_y`, `ce90`, `ce95`, `ce` (circular error by configured level, e.g. `{90.0: …, 95.0: …, 99.7: …}`), `rmse`, `min_error`, `max_error`, `std_dev` (standard deviation of the error), `num_points` (confident key points), `valid_pixels`, `total_pixels`, plus the `quality` confidence and the `summary_file` path
 - **ReportPaths**: Generated visualization and product file paths
 
 ## Configuration
@@ -395,6 +414,7 @@ KARIOS uses two types of configurations:
 The processing configuration defines algorithm parameters and is loaded from JSON files. The default configuration is located in [karios/configuration/processing_configuration.json](karios/configuration/processing_configuration.json).
 
 This configuration includes:
+
 - **KLT matching parameters**: Corner detection, window sizes, quality thresholds
 - **Accuracy analysis settings**: Confidence thresholds for statistical calculations  
 - **Plot configurations**: Figure sizes, color maps, axis limits
@@ -412,6 +432,8 @@ runtime_config = RuntimeConfiguration(
     gen_kp_mask=True,             # Generate key point mask
     gen_delta_raster=True,        # Generate displacement raster
     generate_kp_chips=True,      # Enable chip generation
+    mosaic_tile_size=256,         # Optional: checkerboard mosaic tile size in pixel, 0 (default) disables it
+    generate_overlay=True,        # Optional: overlay of the monitored image in red and the reference in cyan
     dem_description="SRTM 30m",   # Optional DEM description for plots
     enable_large_shift_detection=False,
     no_values=[0, 255],           # Optional: filter out key points with these DN values
@@ -425,11 +447,14 @@ When using the CLI, runtime configuration is automatically created from command-
 ### Parameter Details
 
 #### `processing_configuration.shift_image_processing` (Large Shift Matching processing parameters)
+
 - `bias_correction_min_threshold`: Pixel threshold for applying large shift correction
 
 #### `processing_configuration.klt_matching` (Matching processing parameters)
+
 - `xStart`: X margin to skip during matching
 - `tile_size`: Tile size for memory-efficient processing
+- `tile_workers`: Number of tiles matched at the same time, in parallel threads (default `1`). Faster on a multi-core machine, at the cost of about one tile's working memory per worker; the results do not depend on it. See [maxCorners & tile_size](#maxcorners--tile_size).
 - `laplacian_kernel_size`: Aperture size for Laplacian filtering
 - `laplacian_invert_polarity`: Controls monitored-image polarity before Laplacian. `false` (default) keeps pixels as-is, `true` always inverts them (`255 - pixel`), and `"auto"` runs both per tile and keeps the higher-inlier-ratio result. Useful when the two images have opposite feature polarity (e.g. cross-sensor or signed elevation data).
 
@@ -451,7 +476,34 @@ reference image, as described by the OpenCV documentation goodFeaturesToTrack, a
 Refer to section [KLT param leverage](#klt-param-leverage) for details
 
 #### `processing_configuration.accuracy_analysis`
+
 - `confidence_threshold`: Minimum confidence score for statistical analysis. If `None`, not applied.
+- `zncc_threshold`: Minimum ZNCC of a key point's patches for its displacement to be used in
+  the statistics (RMSE, CE90, CE95, circular error plot), on top of `confidence_threshold`, from
+  -1 to 1. `null` (default) for no ZNCC selection. ZNCC is not computed when a large shift was
+  applied: the statistics then use `confidence_threshold` only, with a warning. Not to be
+  confused with `plot_configuration.coverage.zncc_threshold`, which only draws a contour.
+- `ce_levels`: Circular error levels to compute and report, in percent, each strictly between 0
+  and 100 (`[90, 95]` by default). CE<sub>p</sub> is the radius of the circle holding p % of
+  the displacements of the key points the statistics use. Each level gets a `ce<p>` key in
+  `summary.json` (`ce99.7` for 99.7), a line in the console summary, a row in the HTML report,
+  and a circle, a radial error marker and a text line in the circular error plot. `ce90` and
+  `ce95` are always in `summary.json`. Overridden by `--ce-levels`. See the
+  [settings cookbook](https://telespazio-tim.github.io/karios/cookbook/config.html#ce-levels).
+
+#### `processing_configuration.image_downsampling`
+
+- `ratio`: Integer factor both images (and the mask) are block-reduced by before matching, `1`
+  (default) to keep them at full resolution.
+- `reduce_reference`: When the reference is not on the monitored grid but finer by an integer
+  factor, block-reduce it onto the monitored grid instead of rejecting the pair (default
+  `true`; `false`, or the `--no-reference-reduction` option, rejects such a pair). For example a Sentinel-2 10 m band against a Landsat 30 m image reframed on the same
+  tile: each 3 x 3 block of reference pixels becomes one 30 m pixel, their mean rounded as
+  sen2like and sen2cor do; a block holding a no-data pixel becomes no data. It applies only when
+  this is exact, with no resampling: same CRS, north-up grids, the same integer factor along
+  both axes, and the monitored footprint starting on a reference pixel corner inside the
+  reference. Otherwise the pair is rejected, with the reason. The reduced reference is written
+  to the output directory as `reduced_x<factor>_<reference>.tif`, and `ratio` applies after it.
 
 Plot configuration parameters for `overview`, `shift`, `dem`, and `ce` plots control figure sizes, color maps, and axis limits.
 
@@ -462,6 +514,14 @@ Plot configuration parameters for `overview`, `shift`, `dem`, and `ce` plots con
 - `shift_auto_axes_limit` : auto compute KP shift error colorbar scale
 - `shift_axes_limit` : KP shift error colorbar maximum limit, N/A if `shift_auto_axes_limit` is `true`
 - `theta_colormap` : matplotlib color map name for the KP theta error scatter plot
+- `shift_vmin` : KP shift error colorbar minimum, `null` (default) for 0
+- `shift_vmax` : KP shift error colorbar maximum, `null` (default) for `shift_axes_limit`, or the
+  computed limit when `shift_auto_axes_limit` is `true`. Takes precedence over both
+- `theta_vmin` : KP theta error colorbar minimum in degrees, default `-180`
+- `theta_vmax` : KP theta error colorbar maximum in degrees, default `180`
+
+The KARIOS 3.0.0 keys `shift_axes_min_limit`, `theta_min_limit` and `theta_max_limit` are still
+accepted, with a deprecation warning, as `shift_vmin`, `theta_vmin` and `theta_vmax`.
 
 #### `plot_configuration.shift` (shift by row/col group plot parameters)
 
@@ -479,10 +539,18 @@ Plot configuration parameters for `overview`, `shift`, `dem`, and `ce` plots con
 - `histo_mean_bin_size`: KP altitude histogram bin size (altitude ranges size)
 
 #### `plot_configuration.ce` (Circular error plot parameters)
+
 - `fig_size` : Height size of the generated figure in inches, width is 5/3 of the height
 - `ce_scatter_colormap` : matplotlib color map name for the KP shift density scatter plot
+- `ce_scatter_limit` : limit of both axes of the circular error scatter plot, which span
+  `-ce_scatter_limit` to `ce_scatter_limit` so that the plot stays centered, in meter (pixel
+  when the resolution is unknown), `null` (default) for a limit computed from the data
+
+The KARIOS 3.0.0 keys `ce_auto_limit` and `ce_axes_limit` are still accepted, with a deprecation
+warning: `ce_auto_limit: false` sets `ce_scatter_limit` to `ce_axes_limit`.
 
 #### `plot_configuration.coverage` (Key point coverage plot parameters, `--debug` only)
+
 - `fig_size` : Height size of the generated figure in inches
 - `grid_size` : number of grid cells along each axis used to bin key points for the
   density and quality maps
@@ -499,7 +567,8 @@ KARIOS generates several types of outputs:
 #### Statistical Files
 
 - **CSV file**: Key points with dx/dy deviations and confidence scores (see [CSV Output section](#csv-output))
-- **correl_res.txt**: Summary statistics (RMSE, CE90, etc.)
+- **correl_res.txt**: Summary statistics (RMSE, min/max error, standard deviation, CE90, CE95, number of key points)
+- **summary.json**: Statistics (mean, standard deviation, CE90, CE95 and the other configured `ce_levels`, valid pixels) and the matching confidence, machine readable (see [Matching Confidence section](#matching-confidence))
 
 #### Visualizations
 
@@ -517,6 +586,8 @@ KARIOS generates several types of outputs:
   points can cluster in the most textured regions and leave the rest of the scene
   unmatched, which the CSV's aggregate statistics cannot reveal on their own.
 - **dem_*.png**: DEM-based altitude analysis (if DEM provided)
+- **05_mosaic.avif** (lossless `.png` if Pillow has no AVIF support): Color checkerboard mosaic at native resolution, alternating reference (blue) and monitored (red) image tiles, each image histogram equalized to 8 bit, to eyeball misregistration at tile edges. Shown in the *Mosaic* tab of the HTML report (if `--mosaic-tile-size` is not 0)
+- **06_overlay.avif** (lossless `.png` if Pillow has no AVIF support): Color overlay at native resolution, the monitored image in the red channel and the reference in the green and blue ones, each histogram equalized to 8 bit: aligned features are gray, shifted ones fringed in red and cyan. Shown in the *Overlay* tab of the HTML report (if `--generate-overlay`)
 
 #### Products (Optional)
 
@@ -529,7 +600,67 @@ KARIOS generates several types of outputs:
 
 - Copy of the processing configuration used
 
+### Matching Confidence
+
+KLT returns key points even between two unrelated images, and the statistics computed on them then look like a measurement. `karios process` therefore rates its confidence that the key points measure a real misregistration, from three indicators computed on the key points above the confidence threshold:
+
+| Indicator | Meaning | Related images | Unrelated images |
+|---|---|---|---|
+| Median ZNCC | Correlation of the key points' 57×57 patches in both images, from -1 to 1 | 0.85-0.88 | 0.03-0.06 |
+| Coherent key points | Share of key points whose shift is within 1 px of the median of their 8 nearest neighbours: a misregistration is smooth, false matches are random | 97 % | 5-6 % |
+| Tracking ratio | Share of the corners detected in the reference that pass KLT's forward-backward check | 36-39 % | 3.3-3.5 % |
+
+(Measured on 2000 and 3000 px crops of the Landsat-9 / Sentinel-2 test pair, against the same monitored crop on another area, offset, or flipped.)
+
+Each indicator is mapped linearly to [0, 1] between its unrelated level and its related one (0.1 to 0.5 for the ZNCC, 20 % to 70 % for the coherence, 5 % to 20 % for the tracking ratio), and the confidence, from 0 to 100 %, is their mean. The ZNCC is not available when a large shift was applied, nor the tracking ratio with `--resume`: the confidence then comes from the others. The verdict is:
+
+- **reliable**: confidence of 70 % or more
+- **doubtful**: confidence between 30 % and 70 %
+- **unreliable**: confidence below 30 %, or fewer than 30 key points above the confidence threshold
+
+An unreliable result means the images are unrelated, or misregistered beyond the matching range: the statistics are then meaningless. The verdict, the indicators and the reasons for a confidence below 1 are printed in the console summary, shown on the summary page of the HTML report, and written to `summary.json`. The exit status is not affected.
+
+A scene only partly related to the reference, half of it say, can still be rated reliable: key points rarely survive on the unrelated part, so the statistics come from the related one.
+
 ## Output File Formats
+
+### summary.json
+
+Written next to `correl_res.txt`, with the statistics of the console summary (mean and standard deviation in pixels, CE90, CE95 and the other configured `ce_levels` in the image CRS unit when it has a pixel size, in pixels otherwise) and the [matching confidence](#matching-confidence):
+
+```json
+{
+  "monitored_image": "mon.tif",
+  "reference_image": "ref.tif",
+  "matched_points": 7813,
+  "valid_pixels": 8963138,
+  "total_pixels": 9000000,
+  "confidence_threshold": 0.4,
+  "zncc_threshold": null,
+  "statistics": {
+    "num_points": 5329,
+    "mean_x": -0.0587,
+    "mean_y": 0.1195,
+    "std_x": 0.3005,
+    "std_y": 0.3976,
+    "ce90": 5.7159,
+    "ce95": 8.5424
+  },
+  "quality": {
+    "confidence": 1.0,
+    "verdict": "reliable",
+    "detected_points": 20000,
+    "tracked_points": 7813,
+    "confident_points": 5329,
+    "tracking_ratio": 0.39065,
+    "median_zncc": 0.851,
+    "coherent_fraction": 0.973,
+    "reasons": []
+  }
+}
+```
+
+The confidence, the tracking ratio and the coherent fraction are fractions from 0 to 1 there, not percentages. Undefined values, the statistics without any key point above the confidence threshold or an indicator that is not available, are `null`.
 
 ### CSV Output
 
@@ -549,6 +680,7 @@ KARIOS generates a CSV file containing all key points detected by the KLT matche
 | `zncc_score` | Zero-mean Normalized Cross-Correlation score | -1.0 to 1.0 | Optional: only if large shift detection is disabled |
 
 **Notes:**
+
 - The CSV uses semicolon (`;`) as separator
 - `zncc_score` is only computed for a selection of key points with KLT score above the confidence threshold
 - `zncc_score` provides additional matching quality assessment using normalized cross-correlation
@@ -601,6 +733,7 @@ When input images are georeferenced, KARIOS generates a GeoJSON file (`kp_delta.
 | `zncc_score` | Cross-correlation score | -1.0 to 1.0 | Optional, can be `null` |
 
 **Coordinate System:**
+
 - Point coordinates are in the same coordinate reference system as the input images
 - Coordinates are transformed from pixel space to geographic space using the image's geotransform
 - The CRS is specified in the `crs` object using the EPSG code from the reference image
@@ -622,7 +755,7 @@ karios process monitored.tif reference.tif --generate-kp-chips
 
 ### Output Structure
 
-```
+```text
 results/
 └── chips/
     ├── {monitored_filename}/
@@ -648,6 +781,7 @@ results/
 | `*_chips.vrt` | Virtual raster mosaics for easy visualization in GIS software |
 
 **Notes:**
+
 - Chips near image boundaries are automatically excluded
 - Coordinate pairs (x,y) in filenames refer to the key point location in the reference image
 - Chips are extracted at the detected displacement location in the monitored image
@@ -707,9 +841,9 @@ and no additional memory.
 
 This output uses box plot to show statistics of KP on altitudes groups.
 
-_The box extends from the first quartile (Q1) to the third quartile (Q3) of the data, with a line at the median. The whiskers extend from the box to the farthest data point lying within 1.5x the inter-quartile range (IQR) from the box. Flier points are those past the end of the whiskers. See https://en.wikipedia.org/wiki/Box_plot for reference._
+*The box extends from the first quartile (Q1) to the third quartile (Q3) of the data, with a line at the median. The whiskers extend from the box to the farthest data point lying within 1.5x the inter-quartile range (IQR) from the box. Flier points are those past the end of the whiskers. See <https://en.wikipedia.org/wiki/Box_plot> for reference.*
 
-```
+```text
      Q1-1.5IQR   Q1   median  Q3   Q3+1.5IQR
                   |-----:-----|
   o      |--------|     :     |--------|    o  o
@@ -718,7 +852,7 @@ flier             <----------->            fliers
                        IQR
 ```
 
-> credits https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.boxplot.html
+> credits <https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.boxplot.html>
 
 ## Input Data Relationships
 
@@ -751,11 +885,12 @@ Understanding how input files relate to each other:
 
 #### Image Compatibility Errors
 
-```
+```text
 KariosException: Monitored image geo info not compatible with reference image
 ```
 
 **Solution**: Ensure both images have:
+
 - Same coordinate system (EPSG code)
 - Same pixel resolution
 - Same geographic extent
@@ -763,11 +898,19 @@ KariosException: Monitored image geo info not compatible with reference image
 
 #### Mask or DEM Compatibility Errors
 
-```
+```text
 KariosException: Mask geo info not compatible with monitored image
 ```
 
 **Solution**: Ensure mask has the same geometry as monitored image
+
+#### Unreliable Matching Confidence
+
+```text
+Matching confidence: UNRELIABLE (0 %)
+```
+
+The key points do not measure a misregistration (see [Matching Confidence](#matching-confidence)). **Solution**: check that both images cover the same scene; if they do, the misregistration may exceed the matching range: try `--enable-large-shift-detection`, a larger `matching_winsize` or `maxLevel`, or align the images first with `karios align`.
 
 ### Performance Optimization
 
@@ -803,35 +946,53 @@ karios process monitored.tif reference.tif --enable-large-shift-detection
 
 ### Global Alignment (`karios align`)
 
-`karios align` estimates and applies a global 2D homography to bring the monitored image onto the reference's pixel grid. It is exposed as a standalone command — run it before `karios process` (with the aligned monitored image as input) when the inputs have significant rotation, scale, or perspective differences:
+`karios align` estimates and applies a global 2D homography to align the monitored image on the reference, keeping its CRS, grid and resolution. It is exposed as a standalone command — run it before `karios process` (with the aligned monitored image as input) when the inputs have significant rotation, scale, or perspective differences:
 
 ```bash
 karios align monitored.tif reference.tif --out ./aligned
-karios process ./aligned/monitored_global_aligned.tiff ./aligned/reference_global_aligned.tiff
+# Optionally, keep the 20000 strongest SIFT keypoints per image instead of 10000 (0 keeps all)
+karios align monitored.tif reference.tif --out ./aligned --sift-nfeatures 20000
+# karios process needs both images on one grid: resample the reference onto the
+# aligned image's, with the gdalwarp command `karios align` prints, e.g.
+gdalwarp -r cubic -t_srs EPSG:32631 -te 637530.0 4805820.0 659670.0 4829340.0 -tr 3.75 3.75 reference.tif ./aligned/reference_on_grid.tif
+karios process ./aligned/monitored_global_aligned.tiff ./aligned/reference_on_grid.tif
 ```
 
 The pipeline:
 
 1. **Preprocess** both inputs to uint8 with a percentile stretch and CLAHE, which equalises radiometry between sensors.
-2. **Detect** SIFT keypoints and 128-dim descriptors on both images.
-3. **Match** descriptors with a brute-force L2 matcher, then filter with Lowe's ratio test and a mutual nearest-neighbour cross-check.
-4. **Fit** a 3×3 homography (8 DOF — translation, rotation, scale, shear, perspective) with `cv2.findHomography` + RANSAC.
-5. **Refine** with `cv2.findTransformECC(MOTION_HOMOGRAPHY)` on Sobel gradient magnitudes (sensor-invariant), starting from both the RANSAC fit and — when available — a geotransform-derived prior. The highest ECC wins.
-6. **Warp** the monitored image with `cv2.warpPerspective` onto the reference's pixel grid. Reference is passed through unchanged. Both outputs share the reference's geotransform so they overlay directly in QGIS.
+2. **Work at a common resolution** when both images are georeferenced: their georeferencing gives a prior homography — directly from the geotransforms for two north-up images in the same CRS, otherwise fitted on a grid of monitored pixels reprojected into the reference's pixels, which takes any pair of CRS and rotated or mirrored grids (a PhiSat scene in WGS 84 fits a UTM Sentinel-2 tile within a pixel). The monitored image is straightened by the prior into the reference's orientation, since SIFT does not handle a mirrored image; the finer image is area-averaged down to the coarser one's pixel size, and the reference is cropped to the monitored footprint plus a search margin of half its size; only that window is read from disk. The georeferencing error has to fit in that margin: when the result looks cut short by the window (no plausible estimate, a gradient correlation under 0.2, or a shift beyond 75% of the margin), the margin is doubled, up to the whole reference, and the best result of the windows tried is kept. Otherwise a much finer monitored image has keypoints of details the reference cannot show, and a small footprint leaves most reference keypoints without a counterpart.
+3. **Search the translation** left by the georeferencing, by zero-mean correlation of a fully valid central block of the monitored image over the search window. ECC only corrects a few pixels, so a georeferencing kilometres off needs this coarse start.
+4. **Detect** SIFT keypoints and 128-dim descriptors on both images. By default the 10000 strongest per image are kept; `--sift-nfeatures N` keeps the N strongest, and `0` keeps them all, at the cost of a longer matching on large images.
+5. **Match** descriptors with a brute-force L2 matcher, or a FLANN KD-tree above 10⁸ descriptor pairs (a scene on a 10 m Sentinel-2 crop can have half a million reference keypoints), then filter with Lowe's ratio test and a mutual nearest-neighbour cross-check.
+6. **Fit** a 3×3 homography (8 DOF — translation, rotation, scale, shear, perspective) with `cv2.findHomography` + RANSAC. With a prior, a SIFT failure is not fatal: the other starting points remain.
+7. **Refine** with `cv2.findTransformECC(MOTION_HOMOGRAPHY)` on Sobel gradient magnitudes (sensor-invariant): a 25-iteration probe from every starting point (the RANSAC fit, the prior and the translation search), then up to 200 iterations from the probe that correlates best only.
+8. **Select**: with a prior, estimates too far from it to be a georeferencing correction are rejected (a reflection, a scale change beyond ×1.5, an anisotropy beyond 1.3, a rotation beyond 30°, or a move beyond the search window), and the gradient correlation of the others, computed on the pixels they all cover, picks the result. Without a prior, the RANSAC fit refined by ECC is kept.
+9. **Warp** the monitored image with `cv2.warpPerspective` by nearest neighbour, which keeps its original pixel values, onto its own grid, in its own CRS: same pixel size and pixel edges, extended or cropped by whole pixels to its corrected valid footprint, so a correction of whole pixels moves the georeferencing and leaves the pixels untouched. A rotated or mirrored grid becomes north-up in the same CRS, at the same pixel area. The output overlays the reference in QGIS, which reprojects on the fly. Without georeferencing on both images there is no CRS to bring the correction back to: the output then covers the monitored footprint in the reference on a grid nested in the reference's, its pixel the reference's divided by the smallest integer that keeps the monitored resolution (a 4.1 m image on a 30 m reference gets 30 / 8 = 3.75 m pixels; one coarser than the reference gets the reference's own pixels), georeferenced in the reference's CRS.
 
-The command writes:
+The command writes `<mon_stem>_global_aligned.tiff`, the monitored image aligned on the reference, and `<mon_stem>_global_alignment.json`, the alignment itself.
 
-- `<mon_stem>_global_aligned.tiff` — the monitored image warped into the reference frame
-- `<ref_stem>_global_aligned.tiff` — the reference, passed through unchanged
-- `<mon_stem>_global_aligned__<source>_ecc<score>.tiff` — one sibling per ECC-converged starting point (e.g. `__RANSAC_ecc0.221.tiff`, `__prior_ecc0.046.tiff`). On weakly-correlated cross-sensor imagery, ECC scores can be too low to discriminate reliably — opening every candidate in QGIS and overlaying on the reference lets you pick the visually best one by eye.
-
-The final 3×3 homography and an approximate decomposition (rotation, scale-x/y, translation, perspective magnitude, RANSAC inlier ratio) are printed to stdout.
+The final 3×3 homography, an approximate decomposition (rotation, scale-x/y, translation, perspective magnitude, RANSAC inlier ratio), the output grid and the `gdalwarp` command resampling the reference onto it are printed to stdout.
 
 **Use cases**:
 
 - Cross-sensor pairs with significant rotation, scale, or perspective differences
 - Inputs with inaccurate geotransforms (one or both products mis-registered)
 - Removing systematic geometric error before fine KLT matching
+
+#### Applying one alignment to the other bands of a product
+
+The homography estimated on each band of one product differs slightly from band to band, so bands aligned separately no longer overlay. Align one band and apply its alignment to the others with `--apply-to`, repeated for each band, or later from the saved alignment with `--load-transform`, which takes no reference image:
+
+```bash
+karios align B04.tif reference.tif --out ./aligned --apply-to B02.tif --apply-to B03.tif
+# Later, without estimating it again
+karios align B08.tif --load-transform ./aligned/B04_global_alignment.json --out ./aligned
+```
+
+Each image is written as `<stem>_global_aligned<ext>`. A band on the aligned band's grid (same size, geotransform and CRS) comes out on its output grid, pixel for pixel, so the aligned bands stack. A band on another grid, like a 20 m band of a 10 m product, is placed on the aligned band by their georeferencing, corrected the same way, and keeps its own grid and CRS over its corrected footprint. Without georeferencing on the aligned band or the reference, the alignment only applies to images on the aligned band's grid.
+
+The JSON file holds the 3×3 homography from the monitored pixels to the reference pixels and the one the georeferencing implies (OpenCV pixel-center coordinates), the size, geotransform and CRS of both images, and the output grid.
 
 ### Resume Functionality
 
@@ -842,12 +1003,13 @@ karios process monitored.tif reference.tif --resume --out ./existing_results
 ```
 
 **Requirements**:
+
 - Previous KLT CSV results must exist in output directory
 - Same images pair and configuration
 
 ## Additionnal Documentation
 
-[Software User Manual](https://github.com/telespazio-tim/karios/blob/telespazio-tim-add-sum/docs/EDAP%2B.SUM.001_0.1%20KARIOS%20User%20Manual%20v.2.0_FINAL.pdf)
+[Software User Manual](docs/EDAP%2B.SUM.001_0.1%20KARIOS%20User%20Manual%20v.2.0_FINAL.pdf)
 
 ## License
 

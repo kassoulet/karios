@@ -42,7 +42,7 @@ from numpy.typing import NDArray
 from pandas import DataFrame
 
 from karios.core.configuration import KLTConfiguration
-from karios.core.radiometry import laplacian_to_uint8
+from karios.core.radiometry import laplacian_to_uint8, to_uint8
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,10 @@ _RANSAC_REPROJ_PX = 2.0
 _MIN_POINTS_FOR_FIT = 50
 
 # Final forward-backward consistency limit, matching `klt.klt_tracker`.
+# Tighter than the shared default: the matcher was validated across four scenes
+# with these bounds.
+_LEVEL_PERCENTILES = (0.5, 99.5)
+
 _BACK_THRESHOLD = 0.1
 
 
@@ -78,11 +82,11 @@ def _pyramid_level(image: NDArray, scale: int, ksize: int, laplacian_power: floa
             interpolation=cv2.INTER_AREA,
         )
 
-    if small.dtype != np.uint8:
-        low, high = np.nanpercentile(small, [0.5, 99.5])
-        small = np.clip((small - low) / max(high - low, 1e-6) * 255, 0, 255).astype(np.uint8)
-
-    return laplacian_to_uint8(cv2.Laplacian(small, cv2.CV_32F, ksize=ksize), power=laplacian_power)
+    # nanpercentile drops NaN but keeps infinities, which then decide the bounds
+    return laplacian_to_uint8(
+        cv2.Laplacian(to_uint8(small, _LEVEL_PERCENTILES), cv2.CV_32F, ksize=ksize),
+        power=laplacian_power,
+    )
 
 
 def _track_level(

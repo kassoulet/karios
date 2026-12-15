@@ -27,12 +27,15 @@ import os
 
 import numpy as np
 from osgeo import gdal
-from pandas import DataFrame, Series
+from pandas import DataFrame
 
 from karios.api.config import RuntimeConfiguration
 from karios.core.image import GdalRasterImage
 
 logger = logging.getLogger(__name__)
+
+# Rows of the key point raster written at once: 2 x 256 x 10980 float32 is 22 MB
+_KP_RASTER_BLOCK_ROWS = 256
 
 
 def _row_slices(sorted_y: np.ndarray):
@@ -47,39 +50,28 @@ def _row_slices(sorted_y: np.ndarray):
         yield int(row), int(start), int(end)
 
 
-def _to_feature(series: Series, geo_transform: tuple, properties: list[str]) -> dict:
-    """Creates a GeoJSON Point feature of a panda `Series`.
-    The panda Series MUST contains axis `x0`, `y0` and properties listed by `properties` parameter.
-    Series value of `properties` axis MUST be numbers.
-    Computes X,Y coordinates of the feature point geometry in image coordinates reference system
-    by implementing https://gdal.org/en/latest/tutorials/geotransforms_tut.html
-    To do so, it uses the given `geo_transform` that should be retrieve from the source image
-    by using gdal `GetGeoTransform` function of `DataSet` object.
-    Series values of `properties` axis are put in the feature properties object.
+def _to_features(points: DataFrame, geo_transform: tuple, properties: list[str]) -> list[dict]:
+    """GeoJSON Point features of every row of `points`, located by `geo_transform`.
 
-    Args:
-        series (Series): x0;y0;dx;dy;score series
-        geo_transform (tuple): target image geotransform
-        properties (list(str)): names of series axis to put as properties in the feature
-
-    Returns:
-        dict: GeoJSON feature
+    Computed column by column, where a DataFrame.apply over the rows took 1-3 s
+    for the 15k key points of a 30 m scene. The coordinates follow
+    https://gdal.org/en/latest/tutorials/geotransforms_tut.html, rotation terms
+    included; NaN properties become None (null), numbers Python floats.
     """
-    # Compute x, y coordinates in image CRS defined by geo_transform
-    x = geo_transform[0] + series["x0"] * geo_transform[1] + series["y0"] * geo_transform[2]
-    y = geo_transform[3] + series["x0"] * geo_transform[4] + series["y0"] * geo_transform[5]
-
-    # Build and return the feature
-    return {
-        "type": "Feature",
-        "geometry": {"type": "Point", "coordinates": [x, y]},
-        # 1* allow convert np.float32 to float that
-        # allow json serialization (serialize np.float32 fail)
-        # nan set to none for good json serialisation
-        "properties": {
-            prop: None if np.isnan(series[prop]) else 1 * series[prop] for prop in properties
-        },
-    }
+    x0 = points["x0"].to_numpy(dtype=np.float64)
+    y0 = points["y0"].to_numpy(dtype=np.float64)
+    xs = (geo_transform[0] + x0 * geo_transform[1] + y0 * geo_transform[2]).tolist()
+    ys = (geo_transform[3] + x0 * geo_transform[4] + y0 * geo_transform[5]).tolist()
+    values = points[properties].to_numpy(dtype=np.float64)
+    rows = np.where(np.isnan(values), None, values).tolist()
+    return [
+        {
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [x, y]},
+            "properties": dict(zip(properties, row)),
+        }
+        for x, y, row in zip(xs, ys, rows)
+    ]
 
 
 class ProductGenerator:
@@ -134,7 +126,8 @@ class ProductGenerator:
         )
         if ref.projection:
             dataset.SetProjection(ref.projection)
-        dataset.SetGeoTransform((ref.x_min, ref.x_res, 0, ref.y_max, 0, ref.y_res))
+        # The full geotransform: a rotated grid has non-zero terms 2 and 4
+        dataset.SetGeoTransform(ref.geo_transform)
         return dataset
 
     def _create_intermediate_raster(self):
@@ -148,39 +141,35 @@ class ProductGenerator:
         output_file_path = os.path.join(self._config.output_directory, "kp_delta.tif")
         dataset = self._open_output_dataset(output_file_path, 2, gdal.GDT_Float32)
 
-        # Fill both bands with NaN at the GDAL level — no Python-side full-image array needed
-        nan32 = float(np.float32(np.nan))
+        nan32 = np.float32(np.nan)
         for band_idx in (1, 2):
-            b = dataset.GetRasterBand(band_idx)
-            b.SetNoDataValue(nan32)
-            b.Fill(nan32)
-            b = None
+            dataset.GetRasterBand(band_idx).SetNoDataValue(float(nan32))
 
-        dx_band = dataset.GetRasterBand(1)
-        dy_band = dataset.GetRasterBand(2)
-
-        # Sort KPs by row so writes are sequential
+        # Sort KPs by row: each block of rows is then a contiguous slice
         order = np.argsort(y_index, kind="stable")
         ys = y_index[order]
         xs = x_index[order]
         dxs = dx_vals[order]
         dys = dy_vals[order]
 
-        # One reusable row buffer — O(x_size) memory regardless of image height
-        row_buf = np.full((1, self._reference_image.x_size), nan32, dtype=np.float32)
-        for row, start, end in _row_slices(ys):
-            cols = xs[start:end]
+        # Every block of rows is written once, both bands together: writing row
+        # by row and band by band rewrote each compressed pixel-interleaved
+        # strip twice per key point row (7.5 s instead of 2.7 s on a 10980 px
+        # tile, in a file twice as large for the same pixels)
+        width, height = self._reference_image.x_size, self._reference_image.y_size
+        block = np.empty((2, _KP_RASTER_BLOCK_ROWS, width), dtype=np.float32)
+        bounds = np.searchsorted(
+            ys, np.arange(0, height + _KP_RASTER_BLOCK_ROWS, _KP_RASTER_BLOCK_ROWS)
+        )
+        for i, top in enumerate(range(0, height, _KP_RASTER_BLOCK_ROWS)):
+            rows = min(_KP_RASTER_BLOCK_ROWS, height - top)
+            block[:, :rows] = nan32
+            start, end = bounds[i], bounds[i + 1]
+            # several key points on one pixel: the last one wins, as before
+            block[0, ys[start:end] - top, xs[start:end]] = dxs[start:end]
+            block[1, ys[start:end] - top, xs[start:end]] = dys[start:end]
+            dataset.WriteArray(block[:, :rows], 0, top)
 
-            row_buf[0, cols] = dxs[start:end]
-            dx_band.WriteArray(row_buf, 0, row)
-            row_buf[0, cols] = nan32
-
-            row_buf[0, cols] = dys[start:end]
-            dy_band.WriteArray(row_buf, 0, row)
-            row_buf[0, cols] = nan32
-
-        dx_band = None
-        dy_band = None
         dataset.FlushCache()
         dataset = None
 
@@ -229,12 +218,8 @@ class ProductGenerator:
         if "mutual_info_score" in self._points.columns:
             columns_to_export.append("mutual_info_score")
 
-        # creates feature for each dataframe rows
-        feature_as_series = self._points.apply(
-            _to_feature,
-            axis=1,
-            geo_transform=self._reference_image.geo_transform,
-            properties=columns_to_export,
+        features = _to_features(
+            self._points, self._reference_image.geo_transform, columns_to_export
         )
 
         feature_collection = {
@@ -243,7 +228,7 @@ class ProductGenerator:
                 "type": "name",
                 "properties": {"name": f"urn:ogc:def:crs:EPSG::{self._reference_image.get_epsg()}"},
             },
-            "features": feature_as_series.to_list(),
+            "features": features,
         }
 
         output_file = os.path.join(self._config.output_directory, "kp_delta.json")

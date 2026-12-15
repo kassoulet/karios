@@ -30,6 +30,16 @@ from karios.core.configuration import AccuracyAnalysisConfiguration
 logger = logging.getLogger(__name__)
 
 
+def ce_label(level: float) -> str:
+    """Display name of a circular error level: CE90, CE99.7"""
+    return f"CE{level:g}"
+
+
+def ce_key(level: float) -> str:
+    """summary.json key of a circular error level: ce90, ce99.7"""
+    return f"ce{level:g}"
+
+
 class GeometricStat:
     """Class to compute statistic.
     TODO: describe computed stats
@@ -44,6 +54,8 @@ class GeometricStat:
     ):
         self.valid = False
         self.confidence = config.confidence_threshold
+        self.zncc_threshold = config.zncc_threshold
+        self.ce_levels = list(config.ce_levels)  # circular error levels to report, in percent
         self.total_pixel = ""  # Valid Pixel included no background
         self.sample_pixel = ""  # Sample of pixel used for statistics
         self.min_x = ""
@@ -73,6 +85,18 @@ class GeometricStat:
         if carto:
             self.v_y = -self.v_y
         self.v_c = points["score"]  # vector of dc displacements
+        self.v_zncc = None  # ZNCC of the key points' patches, when a selection uses it
+        if self.zncc_threshold is not None:
+            if "zncc_score" in points.columns:
+                self.v_zncc = points["zncc_score"]
+            else:
+                # Not computed when a large shift was applied
+                logger.warning(
+                    "No ZNCC score: statistics keep key points by KLT score only, "
+                    "zncc_threshold %s is ignored",
+                    self.zncc_threshold,
+                )
+                self.zncc_threshold = None
         self.total_match = (self.v_x).shape[0]  # All pixels as input
         self.vx_th = np.array(self.v_x.shape).astype(float)
         self.vy_th = np.array(self.v_x.shape).astype(float)
@@ -80,7 +104,8 @@ class GeometricStat:
         self.apply_confidence(self.confidence)
 
     def apply_confidence(self, confidence_threshold):
-        """Filter vx , vy, vc to keep only records with score above confidence threshold.
+        """Filter vx , vy, vc to keep only records with score above confidence threshold,
+        and, with a ZNCC threshold, a ZNCC at least equal to it.
 
         Args:
           confidence_threshold:
@@ -92,6 +117,17 @@ class GeometricStat:
         self.confidence = confidence_threshold
 
         mas = vc.gt(confidence_threshold)
+        if self.v_zncc is not None:
+            # NaN ZNCC (constant patch, or not computed) does not pass
+            zncc_ok = self.v_zncc.ge(self.zncc_threshold)
+            logger.info(
+                "ZNCC threshold %s leaves out %s of the %s key points above confidence %s",
+                self.zncc_threshold,
+                int((mas & ~zncc_ok).sum()),
+                int(mas.sum()),
+                confidence_threshold,
+            )
+            mas = mas & zncc_ok
         logger.info(mas.value_counts())
 
         self.v_x_th = np.array((vx[mas]))
@@ -227,6 +263,9 @@ class GeometricStat:
 
         # Computation CE90 2D :
         v_s = np.sort(np.sqrt(x * x + y * y))
+        if v_s.shape[0] == 0:
+            # No key point above the confidence threshold: nothing to measure
+            return float("nan")
 
         p = percent * v_s.shape[0]
         perc = int(p)
@@ -236,6 +275,20 @@ class GeometricStat:
         perc_frac = p - perc
         ce = v_s[index_n1] + (v_s[index_n2] - v_s[index_n1]) * perc_frac
         return ce
+
+    def compute_ce(self, factor, levels=None) -> dict[float, float]:
+        """Circular error at each level: the radius holding this percentage of the key points.
+
+        Args:
+            factor: scale applied to the displacements (pixel size, or 1 for pixels)
+            levels: levels in percent, the configured ce_levels by default
+
+        Returns:
+            dict[float, float]: circular error by level, NaN without any key point
+        """
+        if levels is None:
+            levels = self.ce_levels
+        return {level: self.compute_percentile(level / 100.0, factor) for level in levels}
 
     def update_statistic_file(self, ref: str, mon: str, out_file_path: str = None):
         """write stats in file

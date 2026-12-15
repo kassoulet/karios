@@ -20,10 +20,11 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import logging
 import os
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
@@ -31,7 +32,6 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 from pandas import DataFrame
-from skimage import io
 
 from karios.core.configuration import KLTConfiguration
 from karios.core.errors import ConfigurationError
@@ -59,6 +59,12 @@ def _to_uint8_legacy_minmax(arr: np.ndarray) -> np.ndarray:
         return arr
     arr_min, arr_max = float(np.nanmin(arr)), float(np.nanmax(arr))
     if arr_max > arr_min:
+        if arr.dtype == np.uint16:
+            # The same formula on each of the 65536 possible values, then one
+            # lookup: identical bytes without three full-tile float64
+            # temporaries (1 GB on a 10980 px tile)
+            values = np.arange(65536, dtype=np.uint16)
+            return ((values - arr_min) / (arr_max - arr_min) * 255).astype(np.uint8)[arr]
         return ((arr - arr_min) / (arr_max - arr_min) * 255).astype(np.uint8)
     return np.zeros_like(arr, dtype=np.uint8)
 
@@ -116,7 +122,7 @@ def _valid_mask(
     ref_box: NDArray,
     mon_no_data: float | None,
     ref_no_data: float | None,
-    no_values: list[int] | None,
+    no_values: list[float] | None,
 ) -> NDArray:
     """Build the matching mask for a pair of boxes.
 
@@ -317,7 +323,7 @@ class KLT:
         conf: KLTConfiguration,
         gen_laplacian: bool = False,
         out_dir: str | None = None,
-        no_values: list[int] | None = None,
+        no_values: list[float] | None = None,
         coarse_to_fine: bool = False,
         laplacian_power: float = 1.0,
     ):
@@ -327,7 +333,7 @@ class KLT:
             conf (KLTConfiguration): KLT configuration
             gen_laplacian: shall dump laplacian results
             out_dir (str | None, optional): laplacian result dir. Defaults to None.
-            no_values (list[int] | None, optional): DN values to exclude from
+            no_values (list[float] | None, optional): DN values to exclude from
                 matching, for products filled with a value other than their
                 declared no-data. Defaults to None.
             coarse_to_fine (bool, optional): descend the pyramid explicitly rather
@@ -357,6 +363,8 @@ class KLT:
         self._laplacian_power = laplacian_power
         self._auto_selected_ksizes: list[tuple[int, int]] = []
         self._selected_polarities: list[str] = []
+        # Corners detected in the reference by the last match(), for its tracking ratio
+        self.detected_points = 0
 
     def match(
         self,
@@ -378,23 +386,64 @@ class KLT:
 
         logger.info("KLT...")
         logger.info("%s %s", mon_img.x_size, mon_img.y_size)
+        self.detected_points = 0
         self._log_polarity_setting()
 
         # iterate over N*N boxes : aim is to limit memory consumption.
-        for x_off in range(0, mon_img.x_size, self._conf.tile_size):
-            if x_off < self._conf.xStart:
-                continue
-
-            for y_off in range(0, mon_img.y_size, self._conf.tile_size):
-                # run matcher on tile
+        tiles = [
+            (x_off, y_off)
+            for x_off in range(0, mon_img.x_size, self._conf.tile_size)
+            if x_off >= self._conf.xStart
+            for y_off in range(0, mon_img.y_size, self._conf.tile_size)
+        ]
+        workers = min(self._conf.tile_workers, len(tiles))
+        if workers > 1:
+            yield from self._match_tiles_in_parallel(tiles, workers, mon_img, ref_img, mask)
+        else:
+            for x_off, y_off in tiles:
                 points = self._match_tile(x_off, y_off, mon_img, ref_img, mask)
-
-                if points is None:
-                    continue
-
-                yield points
+                if points is not None:
+                    yield points
 
         self._log_polarity_summary()
+
+    def _match_tiles_in_parallel(
+        self, tiles, workers, mon_img, ref_img, mask
+    ) -> Iterator[DataFrame]:
+        """`_match_tile` of each tile, `workers` at a time, yielded in tile order.
+
+        No more than `workers` tiles are in flight, so memory stays bounded
+        whatever the consumer's pace. Each tile runs on a copy of this matcher
+        with its own counters, merged back in tile order: the results do not
+        depend on which thread finishes first.
+        """
+        logger.info("Matching %s tiles, %s at a time", len(tiles), workers)
+
+        def run(tile):
+            worker = copy.copy(self)
+            worker.detected_points = 0
+            worker._auto_selected_ksizes = []  # pylint: disable=protected-access
+            worker._selected_polarities = []  # pylint: disable=protected-access
+            return worker._match_tile(*tile, mon_img, ref_img, mask), worker
+
+        remaining = iter(tiles)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = deque(pool.submit(run, tile) for tile in itertools.islice(remaining, workers))
+            try:
+                while pending:
+                    points, worker = pending.popleft().result()
+                    tile = next(remaining, None)
+                    if tile is not None:
+                        pending.append(pool.submit(run, tile))
+                    self.detected_points += worker.detected_points
+                    # pylint: disable=protected-access
+                    self._auto_selected_ksizes.extend(worker._auto_selected_ksizes)
+                    self._selected_polarities.extend(worker._selected_polarities)
+                    if points is not None:
+                        yield points
+            finally:
+                for future in pending:
+                    future.cancel()
 
     def _match_tile(self, x_off, y_off, mon_img, ref_img, mask) -> DataFrame | None:
         logger.info("Tile: %s %s (%s %s)", x_off, y_off, mon_img.x_size, mon_img.y_size)
@@ -483,6 +532,9 @@ class KLT:
             if self._conf.laplacian_kernel_size == "auto":
                 self._auto_selected_ksizes.append((mon_ksize, ref_ksize))
             if self._gen_laplacian:
+                # skimage.io costs 0.3 s at import, only for these dumps
+                from skimage import io  # pylint: disable=import-outside-toplevel
+
                 suffix = "_inv" if invert_mon else ""
                 # drop the margin so the dump matches the geometry in its file name
                 tile = (slice(pad_y, pad_y + y_size), slice(pad_x, pad_x + x_size))
@@ -522,6 +574,7 @@ class KLT:
         points["x0"] = points["x0"] - pad_x + x_off
         points["y0"] = points["y0"] - pad_y + y_off
 
+        self.detected_points += initial_nb_points
         logger.info("NbPoints(init/final): %s / %s", initial_nb_points, len(points.dx))
         logger.info("DX/DY(KLT) MEAN: %s / %s", points.dx.mean(), points.dy.mean())
         logger.info("DX/DY(KLT) STD: %s / %s", points.dx.std(), points.dy.std())
@@ -727,8 +780,11 @@ class KLT:
             )
             return (mon_ksize, ref_ksize), ratio, result
 
-        with ThreadPoolExecutor() as executor:
-            run_results = executor.map(lambda args: _run(*args), combinations)
+        # One combination at a time: OpenCV already spreads each tracking over
+        # all cores, so a thread per combination bought no speed, only memory
+        # (on 2745 px tiles, 4.8 GB with 16 threads, mostly freed memory kept
+        # by glibc's per-thread arenas, against 1.1 GB, for the same results)
+        run_results = [_run(*args) for args in combinations]
 
         scores: dict[tuple[int, int], float] = {}
         best_result = None
